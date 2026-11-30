@@ -448,7 +448,11 @@ fn run(
     stop: &Arc<AtomicBool>,
     rec: Option<&mut Recorder>,
 ) -> std::io::Result<Outcome> {
-    let opts = Options { drive_db: a.drive_db, tx_latency: (lead_samples(a) + latency_samples(a)) as i64 };
+    let opts = Options {
+        drive_db: a.drive_db,
+        tx_latency: (lead_samples(a) + latency_samples(a)) as i64,
+        ptt_latency: Some(lead_samples(a) as i64),
+    };
     let host = Host::bind(&a.addr, a.port)?;
     let mode = match a.fm {
         Some(bw) => format!("FM {bw:?}"),
