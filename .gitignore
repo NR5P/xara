@@ -1,3 +1,6 @@
 /target
 /ios/build
 /macos/build
+/build
+/android/.kotlin
+/android/app/.cxx

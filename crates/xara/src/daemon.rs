@@ -56,6 +56,7 @@ struct Args {
     radio: bool,
     ptt: Option<PttSpec>,
     timing: PttTiming,
+    audio_latency: Duration,
     record: Option<PathBuf>,
     hf_given: bool,
     monitor: bool,
@@ -92,6 +93,7 @@ fn defaults() -> Args {
         radio: false,
         ptt: None,
         timing: PttTiming::default(),
+        audio_latency: Duration::ZERO,
         record: None,
         hf_given: false,
         monitor: false,
@@ -149,6 +151,7 @@ fn take(a: &mut Args, k: &str, mut v: impl FnMut() -> Result<String, String>) ->
         "--radio" => a.radio = true,
         "--ptt" => a.ptt = Some(PttSpec::parse(&v()?)?),
         "--ptt-lead-ms" => a.timing.lead = Duration::from_millis(num(k, &v()?)?),
+        "--audio-latency-ms" => a.audio_latency = Duration::from_millis(num(k, &v()?)?),
         "--ptt-tail-ms" => a.timing.tail = Duration::from_millis(num(k, &v()?)?),
         "--ptt-max-s" => a.timing.max_on = Duration::from_secs(num(k, &v()?)?),
         "--record" => a.record = Some(PathBuf::from(v()?)),
@@ -232,6 +235,9 @@ fn check(a: &Args) -> Result<(), String> {
     if a.timing.lead > Duration::from_secs(1) || a.timing.tail > Duration::from_secs(1) {
         return Err("--ptt-lead-ms and --ptt-tail-ms must be <= 1000".into());
     }
+    if a.audio_latency > Duration::from_secs(1) {
+        return Err("--audio-latency-ms must be <= 1000".into());
+    }
     if a.timing.max_on.is_zero() || a.timing.max_on > Duration::from_secs(120) {
         return Err("--ptt-max-s must be 1..120".into());
     }
@@ -296,6 +302,12 @@ fn with_config(argv: &[String]) -> Result<(Option<PathBuf>, Vec<String>), String
 
 fn lead_samples(a: &Args) -> usize {
     a.timing.lead.as_millis() as usize * (audio::RATE / 1000) as usize
+}
+
+/// Output + input latency of the sound devices, which the station's timing must allow for but
+/// which (unlike PTT lead) is not added to the audio: it is already there in the hardware.
+fn latency_samples(a: &Args) -> usize {
+    a.audio_latency.as_millis() as usize * (audio::RATE / 1000) as usize
 }
 
 fn state_dir(a: &Args) -> Option<PathBuf> {
@@ -436,7 +448,7 @@ fn run(
     stop: &Arc<AtomicBool>,
     rec: Option<&mut Recorder>,
 ) -> std::io::Result<Outcome> {
-    let opts = Options { drive_db: a.drive_db, tx_latency: lead_samples(a) as i64 };
+    let opts = Options { drive_db: a.drive_db, tx_latency: (lead_samples(a) + latency_samples(a)) as i64 };
     let host = Host::bind(&a.addr, a.port)?;
     let mode = match a.fm {
         Some(bw) => format!("FM {bw:?}"),

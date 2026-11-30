@@ -172,6 +172,7 @@ summary of settings:
 
     --ptt-lead-ms N             PTT held for N ms before xmit (default: 0)
     --ptt-tail-ms N             PTT held for N ms after xmit (default: 100)
+    --audio-latency-ms N        sound device out+in latency to allow for (default: 0)
     --ptt-max-s N               release PTT after N sec max (1-120, default: 30)
 
 ## xara-monitor

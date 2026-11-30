@@ -34,6 +34,14 @@ android {
         jvmTarget = "17"
     }
 
+    // Hamlib rig control: the JNI bridge to the prebuilt libhamlib.so in jniLibs (see ../hamlib/README.md)
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
     buildFeatures {
         compose = true
     }
@@ -51,6 +59,10 @@ val cargoBuild by tasks.registering(Exec::class) {
 tasks.named("preBuild") { dependsOn(cargoBuild) }
 
 dependencies {
+    // USB serial adapters (CP210x/Digirig, FTDI, CH34x, CDC-ACM/QMX) for Hamlib rig control (MIT)
+    implementation("com.github.mik3y:usb-serial-for-android:3.11.0") {
+        exclude(group = "org.jetbrains.kotlin") // plain Java; keep the app's own Kotlin stdlib
+    }
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
     implementation(composeBom)
     implementation("androidx.activity:activity-compose:1.9.3")

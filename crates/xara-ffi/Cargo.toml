@@ -15,3 +15,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [dependencies]
 xara = { path = "../xara", default-features = false }
 xara-host.workspace = true
+
+[features]
+# Higher VARA speeds for owners of a registered VARA copy (forwards to xara).
+registered = ["xara/registered"]

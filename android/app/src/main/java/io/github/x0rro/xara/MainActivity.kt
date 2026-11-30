@@ -160,7 +160,15 @@ fun ModemScreen() {
     var mode by remember { mutableStateOf(Mode.valueOf(prefs.mode)) }
     var ptt by remember { mutableStateOf(Ptt.valueOf(prefs.ptt)) }
     var rigctld by remember { mutableStateOf(prefs.rigctld) }
+    var rigModel by remember { mutableStateOf(prefs.rigModel.toString()) }
+    var rigBaud by remember { mutableStateOf(prefs.rigBaud.toString()) }
+    var lead by remember { mutableIntStateOf(prefs.pttLeadMs) }
+    var pttRts by remember { mutableStateOf(prefs.rigPttRts) }
+    val rigStatus by RigControl.status.collectAsState()
+    val rigConnected by RigControl.connected.collectAsState()
+    var tuneKhz by remember { mutableStateOf("") }
     var drive by remember { mutableIntStateOf(prefs.driveDb) }
+    var latency by remember { mutableIntStateOf(prefs.audioLatencyMs) }
     var lan by remember { mutableStateOf(prefs.lan) }
     var uiControl by remember { mutableStateOf(prefs.uiControl) }
     var allowBuiltIn by remember { mutableStateOf(prefs.allowBuiltIn) }
@@ -180,7 +188,8 @@ fun ModemScreen() {
 
     val start = {
         prefs.call = call; prefs.mode = mode.name; prefs.ptt = ptt.name; prefs.rigctld = rigctld
-        prefs.driveDb = drive; prefs.lan = lan; prefs.uiControl = uiControl; prefs.allowBuiltIn = allowBuiltIn
+        prefs.rigModel = rigModel.toIntOrNull() ?: 1022; prefs.rigBaud = rigBaud.toIntOrNull() ?: 38400; prefs.pttLeadMs = lead; prefs.rigPttRts = pttRts
+        prefs.driveDb = drive; prefs.audioLatencyMs = latency; prefs.lan = lan; prefs.uiControl = uiControl; prefs.allowBuiltIn = allowBuiltIn
         prefs.capture = capture; prefs.playback = playback
         prefs.monitor = monitor; prefs.monitorFrames = monitorFrames; prefs.monitorCalls = monitorCalls
         val builtIn = listOfNotNull(inputs.find { it.id == capture }, outputs.find { it.id == playback }).filter { it.builtIn }
@@ -190,7 +199,12 @@ fun ModemScreen() {
                 "Not transmitting into ${builtIn.first().label}. Connect your radio's USB audio interface."
             else -> null
         }
-        if (problem == null) Modem.start(context, prefs.config())
+        if (problem == null && ptt == Ptt.HAMLIB) {
+            // Open the radio (and its rigctld) first; the modem keys PTT through it
+            RigControl.connect(context, prefs.rigModel, prefs.rigBaud, prefs.rigPttRts) { err ->
+                if (err == null) Modem.start(context, prefs.config()) else problem = err
+            }
+        } else if (problem == null) Modem.start(context, prefs.config())
     }
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { got ->
         if (got[Manifest.permission.RECORD_AUDIO] == true) start() else problem = "Microphone access is needed to hear the radio."
@@ -209,6 +223,7 @@ fun ModemScreen() {
                     onClick = {
                         if (running) {
                             Modem.stop(context)
+                            RigControl.disconnect()
                         } else {
                             val need = listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
                             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
@@ -235,11 +250,57 @@ fun ModemScreen() {
             TextButton({ drive = (drive - 1).coerceAtLeast(-30) }, enabled = editable) { Text("−") }
             TextButton({ drive = (drive + 1).coerceAtMost(0) }, enabled = editable) { Text("+") }
         }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Audio latency  $latency ms", Modifier.weight(1f))
+            TextButton({ latency = (latency - 50).coerceAtLeast(0) }, enabled = editable) { Text("−") }
+            TextButton({ latency = (latency + 50).coerceAtMost(1000) }, enabled = editable) { Text("+") }
+        }
 
         Section("Radio")
         Choice("Audio in", inputs, inputs.find { it.id == capture }, { it?.label ?: "none" }, editable) { capture = it?.id ?: 0 }
         Choice("Audio out", outputs, outputs.find { it.id == playback }, { it?.label ?: "none" }, editable) { playback = it?.id ?: 0 }
-        Choice("PTT", Ptt.entries, ptt, { if (it == Ptt.VOX) "VOX" else "rigctld (network CAT)" }, editable) { ptt = it }
+        Choice("PTT", Ptt.entries, ptt, { it.label }, editable) { ptt = it }
+        if (ptt == Ptt.HAMLIB) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    rigModel, { rigModel = it.filter(Char::isDigit) }, Modifier.weight(1f), enabled = editable,
+                    label = { Text("Hamlib model") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                )
+                OutlinedTextField(
+                    rigBaud, { rigBaud = it.filter(Char::isDigit) }, Modifier.weight(1f), enabled = editable,
+                    label = { Text("Baud") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                )
+            }
+            Toggle("Key PTT with the RTS line (Digirig)", pttRts, editable) { pttRts = it }
+            Note(
+                "Hamlib model 1022 is the Yaesu FT-857, 2057 the QRP Labs QMX. With RTS on, PTT uses the " +
+                    "interface's RTS line like a Digirig cable expects; off, PTT is a CAT command (some radios " +
+                    "then transmit from the mic jack).",
+            )
+            Text(rigStatus, style = MaterialTheme.typography.bodySmall)
+            if (rigConnected) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        tuneKhz, { tuneKhz = it.filter { ch -> ch.isDigit() || ch == '.' } }, Modifier.weight(1f),
+                        label = { Text("Dial frequency (kHz)") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    )
+                    Button({
+                        val hz = tuneKhz.toDoubleOrNull()?.times(1000)
+                        if (hz != null) RigControl.tune(hz)?.let { problem = it }
+                    }) { Text("Tune") }
+                }
+            }
+        }
+        if (ptt != Ptt.VOX) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("PTT lead  $lead ms", Modifier.weight(1f))
+                TextButton({ lead = (lead - 50).coerceAtLeast(0) }, enabled = editable) { Text("−") }
+                TextButton({ lead = (lead + 50).coerceAtMost(1000) }, enabled = editable) { Text("+") }
+            }
+        }
         if (ptt == Ptt.RIGCTLD) {
             OutlinedTextField(
                 rigctld, { rigctld = it }, Modifier.fillMaxWidth(), enabled = editable, label = { Text("rigctld host:port") },

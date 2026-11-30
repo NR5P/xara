@@ -18,7 +18,15 @@ enum class Mode(val label: String, val options: List<String>) {
     val isHF: Boolean get() = this == HF500 || this == HF2300 || this == HF2750
 }
 
-enum class Ptt { VOX, RIGCTLD }
+enum class Ptt(val label: String) {
+    VOX("VOX"),
+    RIGCTLD("rigctld (network CAT)"),
+    HAMLIB("Hamlib USB CAT (Digirig, QMX…)"),
+}
+
+/** The built-in rigctld that [RigControl] serves for [Ptt.HAMLIB]. */
+const val RIG_ADDR = "127.0.0.1:4532"
+
 
 const val COMMAND_PORT = 8300
 const val KISS_PORT = 8100
@@ -40,6 +48,8 @@ data class ModemConfig(
     val monitor: Boolean = false,
     val monitorFrames: Boolean = false,
     val monitorCalls: List<String> = emptyList(),
+    val audioLatencyMs: Int = 0,
+    val pttLeadMs: Int = 0,
 ) {
     val callValid: Boolean
         get() = call.uppercase().matches(Regex("^[A-Z0-9]{3,7}(-[0-9]{1,2})?$")) && !call.uppercase().startsWith("N0CALL")
@@ -49,8 +59,14 @@ data class ModemConfig(
         val a = mutableListOf("--call", call.uppercase())
         a += mode.options
         a += listOf("--audio", "aaudio", "--capture", "$capture", "--playback", "$playback", "--radio")
-        a += listOf("--ptt", if (ptt == Ptt.VOX) "vox" else "rigctld:$rigctld")
+        a += listOf("--ptt", when (ptt) {
+            Ptt.VOX -> "vox"
+            Ptt.RIGCTLD -> "rigctld:$rigctld"
+            Ptt.HAMLIB -> "rigctld:$RIG_ADDR"
+        })
+        if (ptt != Ptt.VOX && pttLeadMs > 0) a += listOf("--ptt-lead-ms", "$pttLeadMs")
         a += listOf("--drive-db", "$driveDb")
+        if (audioLatencyMs > 0) a += listOf("--audio-latency-ms", "$audioLatencyMs")
         a += listOf("--addr", bind, "--port", "$COMMAND_PORT", "--kiss-port", "$KISS_PORT")
         a += listOf("--ui-port", "$UI_PORT", "--ui-addr", bind)
         if (uiControl) a += listOf("--ui-control", "--ui-token", uiToken)
@@ -59,6 +75,7 @@ data class ModemConfig(
             if (monitorFrames) a += "--monitor-frames"
             monitorCalls.forEach { a += listOf("--monitor-call", it) }
         }
+        a += "--registered" // built with the registered feature (licensed VARA owner)
         a += listOf("--state-dir", stateDir.path)
         return a.toTypedArray()
     }
@@ -74,6 +91,11 @@ class Prefs(context: Context) {
     var ptt by string("ptt", Ptt.VOX.name)
     var rigctld by string("rigctld", "192.168.1.10:4532")
     var driveDb by int("driveDb", -5)
+    var audioLatencyMs by int("audioLatencyMs", 0)
+    var rigModel by int("rigModel", 1022) // Hamlib model: 1022 Yaesu FT-857, 2057 QRP Labs QMX
+    var rigBaud by int("rigBaud", 38400)
+    var rigPttRts by bool("rigPttRts", true) // key on the adapter's RTS line (Digirig), else CAT
+    var pttLeadMs by int("pttLeadMs", 250) // radio's TX switching time; 250 measured on an FT-857D
     var lan by bool("lan", false)
     var uiControl by bool("uiControl", false)
     var allowBuiltIn by bool("allowBuiltIn", false)
@@ -95,6 +117,8 @@ class Prefs(context: Context) {
         call, Mode.valueOf(mode), Ptt.valueOf(ptt), rigctld, driveDb, lan, uiControl, uiToken,
         capture, playback, stateDir, monitor, monitorFrames,
         monitorCalls.uppercase().split(' ', ',').filter { it.isNotBlank() },
+        audioLatencyMs,
+        pttLeadMs,
     )
 
     private fun string(k: String, d: String) = object : kotlin.properties.ReadWriteProperty<Any?, String> {
@@ -134,6 +158,9 @@ object AudioDevices {
         return am.getDevices(flag).map {
             val kind = when {
                 it.type in usbTypes -> "USB"
+                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "built-in speaker"
+                it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "built-in earpiece"
+                it.type == AudioDeviceInfo.TYPE_TELEPHONY -> "built-in telephony"
                 it.type in builtInTypes -> "built-in"
                 else -> "type ${it.type}"
             }

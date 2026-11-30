@@ -75,6 +75,7 @@ object Modem {
         handle = 0L
         status.value = "Stopping…"
         val code = withContext(Dispatchers.IO) { Native.stop(h) }
+        RigControl.disconnect() // the modem released PTT on stop; also close the radio
         drainLog()
         running.value = false
         val why = _log.value.lastOrNull { it.startsWith("xara: ") }?.removePrefix("xara: ") ?: "see Log"

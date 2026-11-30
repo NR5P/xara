@@ -96,6 +96,7 @@ struct ModemConfig {
             if monitorFrames { a += ["--monitor-frames"] }
             for c in monitorCalls { a += ["--monitor-call", c] }
         }
+        a += ["--registered"]  // built with the registered feature (licensed VARA owner)
         a += ["--state-dir", Self.stateDir.path]
         return a
     }
