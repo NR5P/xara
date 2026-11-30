@@ -51,7 +51,7 @@ public final class HamlibRig {
     private static Boolean loaded;
     private static String loadError;
 
-    private static final int PTT_CHECKS = 5;
+    private static final int PTT_CHECKS = 20; // up to 1 s: some radios (the QMX) report TX slowly over CAT
     private static final long PTT_CHECK_INTERVAL_MS = 50;
 
     private long handle;
@@ -185,8 +185,13 @@ public final class HamlibRig {
             }
             if ((state != 0) == on)
                 return;
-            if (attempt == PTT_CHECKS - 1)
-                throw new RigException(on ? "the radio did not start transmitting" : "the radio is still transmitting");
+            if (attempt == PTT_CHECKS - 1) {
+                // Keying: the radio took the command but has not reported TX yet; the modem's PTT lead covers
+                // the switch, so carry on. Unkeying must be confirmed: a radio left transmitting is the danger.
+                if (on)
+                    return;
+                throw new RigException("the radio is still transmitting");
+            }
             try {
                 Thread.sleep(PTT_CHECK_INTERVAL_MS);
             } catch (InterruptedException e) {
