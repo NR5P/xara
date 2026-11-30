@@ -9,9 +9,9 @@ import java.util.List;
  * Adapted from Rattlegram Plus Plus (0BSD).
  * The libraries are only loaded by {@link #load()}, which the app calls once the user turns Hamlib on.
  */
-final class HamlibRig {
+public final class HamlibRig {
     /** One Hamlib rig model, for the model picker. */
-    static final class Model {
+    public static final class Model {
         final int id;
         final String manufacturer, name;
 
@@ -28,7 +28,7 @@ final class HamlibRig {
     }
 
     /** Serial settings and supported operations of a model, from Hamlib's capabilities. */
-    static final class ModelInfo {
+    public static final class ModelInfo {
         final int rateMin, rateMax, dataBits, stopBits, parity;
         final boolean serial, canGetFrequency, canSetFrequency, canSetPtt, canGetPtt, canGetMode, canSetMode;
 

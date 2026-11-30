@@ -14,6 +14,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -54,6 +56,7 @@ import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -164,6 +167,18 @@ fun ModemScreen() {
     var rigBaud by remember { mutableStateOf(prefs.rigBaud.toString()) }
     var lead by remember { mutableIntStateOf(prefs.pttLeadMs) }
     var pttRts by remember { mutableStateOf(prefs.rigPttRts) }
+    var picking by remember { mutableStateOf(false) }
+    var rigLabel by remember { mutableStateOf("") }
+    LaunchedEffect(rigModel, ptt) {
+        if (ptt == Ptt.HAMLIB) rigLabel = withContext(Dispatchers.IO) {
+            HamlibModels.all(); HamlibModels.label(rigModel.toIntOrNull() ?: 0)
+        }
+    }
+    if (picking) RadioPicker({ picking = false }) { id ->
+        rigModel = id.toString()
+        rigBaud = HamlibModels.baudFor(id, rigBaud.toIntOrNull() ?: 38400).toString()
+        picking = false
+    }
     val rigStatus by RigControl.status.collectAsState()
     val rigConnected by RigControl.connected.collectAsState()
     var tuneKhz by remember { mutableStateOf("") }
@@ -261,6 +276,9 @@ fun ModemScreen() {
         Choice("Audio out", outputs, outputs.find { it.id == playback }, { it?.label ?: "none" }, editable) { playback = it?.id ?: 0 }
         Choice("PTT", Ptt.entries, ptt, { it.label }, editable) { ptt = it }
         if (ptt == Ptt.HAMLIB) {
+            OutlinedButton({ picking = true }, Modifier.fillMaxWidth(), enabled = editable) {
+                Text(if (rigLabel.isEmpty()) "Choose your radio…" else rigLabel)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     rigModel, { rigModel = it.filter(Char::isDigit) }, Modifier.weight(1f), enabled = editable,
@@ -275,7 +293,7 @@ fun ModemScreen() {
             }
             Toggle("Key PTT with the RTS line (Digirig)", pttRts, editable) { pttRts = it }
             Note(
-                "Hamlib model 1022 is the Yaesu FT-857, 2057 the QRP Labs QMX. With RTS on, PTT uses the " +
+                "Pick your radio from Hamlib's list, or type its model number. With RTS on, PTT uses the " +
                     "interface's RTS line like a Digirig cable expects; off, PTT is a CAT command (some radios " +
                     "then transmit from the mic jack).",
             )
