@@ -1,12 +1,24 @@
-# Hamlib for Android (Rattlegram Plus Plus)
+> This folder is a copy of [doodlecomms/hamlib-android](https://github.com/doodlecomms/hamlib-android) at commit
+> 1456e73; that repository is where the patches and build script are maintained. The prebuilt
+> `libhamlib.so` in `android/app/src/main/jniLibs/` was built from it (`ANDROID_API=24`).
 
-Rattlegram Plus Plus's optional rig control (Menu → Rig Control (Hamlib))
-uses a patched build of
-[Hamlib](https://github.com/Hamlib/Hamlib), shipped as its own shared
-library (`libhamlib.so`) inside the Android app. This folder contains
-everything needed to rebuild that library and replace it in the app, as
-required by the GNU Lesser General Public License, version 2.1 or later
-([COPYING.LIB](COPYING.LIB)).
+# Hamlib for Android
+
+A patched build of [Hamlib](https://github.com/Hamlib/Hamlib) for Android
+apps, shipped as its own shared library (`libhamlib.so`) inside each app.
+This repository contains everything needed to rebuild that library and
+replace it in the apps, as required by the GNU Lesser General Public
+License, version 2.1 or later ([COPYING.LIB](COPYING.LIB)).
+
+## Used by
+
+| App | What it uses Hamlib for | Built with |
+|---|---|---|
+| [Rattlegram Plus Plus](https://github.com/doodlecomms/Rattlegram_Plus_Plus) | Optional rig control (Menu → Rig Control (Hamlib)): reads and sets the radio's frequency and keys it (CAT PTT) over a USB serial cable. A copy of this folder is in the app's [`hamlib/`](https://github.com/doodlecomms/Rattlegram_Plus_Plus/tree/main/hamlib). | `ANDROID_API=24` |
+| Repeaters for Dummies (not yet released) | Rig control over a USB serial cable. | `ANDROID_API=26` (default) |
+| [xara for Android (android-hf-modem)](https://github.com/doodlecomms/android-hf-modem/tree/winlink-field-test) | VARA-compatible HF modem: reads and sets the radio's frequency and keys PTT (CAT, or the adapter's RTS line for a Digirig) over a USB serial cable, served to the modem as a local `rigctld` on 127.0.0.1:4532. Tested on air with a Yaesu FT-857D (Digirig) and a QRP Labs QMX. A copy of this folder is in the app's [`hamlib/`](https://github.com/doodlecomms/android-hf-modem/tree/winlink-field-test/hamlib). | Rattlegram Plus Plus's build (`ANDROID_API=24`) |
+
+All of these apps use the same base revision and the same patches.
 
 The patches and the build script in this folder are released under the
 same license as Hamlib, LGPL-2.1-or-later.
@@ -49,30 +61,19 @@ ABIS=arm64-v8a ./build-hamlib-android.sh  # one ABI
 
 The script clones Hamlib into `.work/`, checks out the pinned revision,
 applies `patches/*.patch`, configures with `--enable-shared
---disable-static --without-libusb`, and writes `libhamlib.so`
-(SONAME `libhamlib.so`) to `jniLibs/<abi>/` (inside this repository it
-goes straight into `app/src/main/jniLibs/<abi>/`; set `JNILIBS_DIR` to put
-it anywhere else).
+--disable-static --without-libusb` for `ANDROID_API` (default 26; use
+`ANDROID_API=24` for Rattlegram Plus Plus, which supports Android 7.0), and
+writes `libhamlib.so` (SONAME `libhamlib.so`) to `jniLibs/<abi>/`. When this
+folder sits inside an app's source tree, it goes straight into the app's
+jniLibs: `android/app/src/main/jniLibs/<abi>/` (Repeaters for Dummies) or
+`app/src/main/jniLibs/<abi>/` (Rattlegram Plus Plus). Set `JNILIBS_DIR` to
+put it anywhere else. It stops if the library has any unresolved symbols or
+depends on libusb.
 
-Rattlegram Plus Plus supports Android 7.0, so its copy is built with
-`ANDROID_API=24` (the script's default is 26):
+## Replacing the library in an app
 
-```bash
-ANDROID_API=24 ./build-hamlib-android.sh
-```
-
-After rebuilding, copy the headers the app's JNI wrapper compiles against:
-`cp -r out/arm64-v8a/include/hamlib ../app/src/main/cpp/hamlib/include/`.
-32-bit x86 is not built; on such a device rig control reports that it is
-unavailable and the rest of the app is unaffected. It stops if the library has any
-unresolved symbols or depends on libusb.
-
-## Replacing the library in the app
-
-The app loads `libhamlib.so` with `System.loadLibrary("hamlib")` (only after
-the user turns Hamlib on) and calls only Hamlib's public C API plus
-`rpt_usb_serial_register()`, from `librattlegram-rig.so`
-(`app/src/main/cpp/rig-hamlib.c`). To use your
+Each app loads `libhamlib.so` with `System.loadLibrary("hamlib")` and calls
+only Hamlib's public C API plus `rpt_usb_serial_register()`. To use your
 own build, replace `lib/<abi>/libhamlib.so` inside the APK with a library
 built from these patches (or your own modified version that keeps that
 function), then re-sign the APK.
