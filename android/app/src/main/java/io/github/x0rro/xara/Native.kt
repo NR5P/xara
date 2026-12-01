@@ -38,4 +38,7 @@ object Native {
 
     /** The serial port is gone; the modem stops, saying [why]. */
     external fun serialFailed(why: String)
+
+    /** Tunes a running (tr)uSDX to [hz]: 0 tuned, 1 none open, 2 not confirmed, 3 another frequency. */
+    external fun trusdxTune(hz: Long): Int
 }
