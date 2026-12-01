@@ -335,7 +335,7 @@ fun ModemScreen() {
         )
 
         Section("Speed")
-        Toggle("Full speed (registered VARA license)", registered, editable) { registered = it }
+        Toggle("Full speed (registered VARA license)", registered, editable) { registered = it; prefs.registered = it }
         Note(
             "Off: the speeds anyone may use. Turn this on only if you own a registered copy of VARA; " +
                 "it allows the faster registered speed levels.",
