@@ -188,6 +188,7 @@ fun ModemScreen() {
     var uiControl by remember { mutableStateOf(prefs.uiControl) }
     var allowBuiltIn by remember { mutableStateOf(prefs.allowBuiltIn) }
     var monitor by remember { mutableStateOf(prefs.monitor) }
+    var registered by remember { mutableStateOf(prefs.registered) }
     var monitorFrames by remember { mutableStateOf(prefs.monitorFrames) }
     var monitorCalls by remember { mutableStateOf(prefs.monitorCalls) }
     var problem by remember { mutableStateOf<String?>(null) }
@@ -207,6 +208,7 @@ fun ModemScreen() {
         prefs.driveDb = drive; prefs.audioLatencyMs = latency; prefs.lan = lan; prefs.uiControl = uiControl; prefs.allowBuiltIn = allowBuiltIn
         prefs.capture = capture; prefs.playback = playback
         prefs.monitor = monitor; prefs.monitorFrames = monitorFrames; prefs.monitorCalls = monitorCalls
+        prefs.registered = registered
         val builtIn = listOfNotNull(inputs.find { it.id == capture }, outputs.find { it.id == playback }).filter { it.builtIn }
         problem = when {
             inputs.none { it.id == capture } || outputs.none { it.id == playback } -> "Choose an audio input and output."
@@ -330,6 +332,13 @@ fun ModemScreen() {
             "xara transmits into the audio output chosen above. Connect a USB audio interface such as a Digirig; " +
                 "with the toggle off, xara will not start on the phone's own speaker or mic. Key the radio with VOX " +
                 "or rigctld.",
+        )
+
+        Section("Speed")
+        Toggle("Full speed (registered VARA license)", registered, editable) { registered = it }
+        Note(
+            "Off: the speeds anyone may use. Turn this on only if you own a registered copy of VARA; " +
+                "it allows the faster registered speed levels.",
         )
 
         Section("Receive")

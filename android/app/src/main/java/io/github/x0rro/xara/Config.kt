@@ -50,6 +50,8 @@ data class ModemConfig(
     val monitorCalls: List<String> = emptyList(),
     val audioLatencyMs: Int = 0,
     val pttLeadMs: Int = 0,
+    /** Registered (full) VARA speeds: only for owners of a registered VARA license. */
+    val registered: Boolean = false,
 ) {
     val callValid: Boolean
         get() = call.uppercase().matches(Regex("^[A-Z0-9]{3,7}(-[0-9]{1,2})?$")) && !call.uppercase().startsWith("N0CALL")
@@ -75,7 +77,7 @@ data class ModemConfig(
             if (monitorFrames) a += "--monitor-frames"
             monitorCalls.forEach { a += listOf("--monitor-call", it) }
         }
-        a += "--registered" // built with the registered feature (licensed VARA owner)
+        if (registered) a += "--registered" // the user owns a registered VARA license
         a += listOf("--state-dir", stateDir.path)
         return a.toTypedArray()
     }
@@ -95,6 +97,7 @@ class Prefs(context: Context) {
     var rigModel by int("rigModel", 1022) // Hamlib model: 1022 Yaesu FT-857, 2057 QRP Labs QMX
     var rigBaud by int("rigBaud", 38400)
     var rigPttRts by bool("rigPttRts", true) // key on the adapter's RTS line (Digirig), else CAT
+    var registered by bool("registered", false) // full speed: off until the user says they own a VARA license
     var pttLeadMs by int("pttLeadMs", 250) // radio's TX switching time; 250 measured on an FT-857D
     var lan by bool("lan", false)
     var uiControl by bool("uiControl", false)
@@ -119,6 +122,7 @@ class Prefs(context: Context) {
         monitorCalls.uppercase().split(' ', ',').filter { it.isNotBlank() },
         audioLatencyMs,
         pttLeadMs,
+        registered,
     )
 
     private fun string(k: String, d: String) = object : kotlin.properties.ReadWriteProperty<Any?, String> {
