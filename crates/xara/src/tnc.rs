@@ -10,6 +10,10 @@ use xara_host::response::{LinkWidth, Response};
 use xara_host::server::{Host, Input};
 use xara_phy::fm::level::FmBandwidth;
 use xara_ui::telemetry::{Bitrate, Control, Event, Telemetry, UI_TUNE_LIMIT};
+
+/// Called with the remote call before a CONNECT is placed; tunes the radio to that station's
+/// frequency if one is known. `Err` refuses the connect, so nothing is sent on the wrong frequency.
+pub type Qsy = Box<dyn FnMut(&str) -> Result<(), String> + Send>;
 const REGISTERED_AFTER: Time = 5 * SECOND;
 pub const HOST_TUNE_LIMIT: Time = 60 * SECOND;
 pub const RESTART_DELAY: Time = 3 * SECOND / 10;
@@ -51,6 +55,7 @@ pub struct Tnc<M: Modem> {
     rx: RxText,
     /// The waveform of the last BITRATE, which the host protocol has no room for.
     modulation: String,
+    qsy: Option<Qsy>,
     /// Audio levels for the debug log, when one is kept.
     levels: Option<Levels>,
 }
@@ -91,6 +96,24 @@ impl Levels {
 }
 
 impl<M: Modem> Tnc<M> {
+    /// Tune the radio for each CONNECT with [`Qsy`] first.
+    pub fn with_qsy(mut self, qsy: Option<Qsy>) -> Self {
+        self.qsy = qsy;
+        self
+    }
+
+    /// Runs the [`Qsy`] hook for `remote`; false (and the reason logged) if it could not tune.
+    fn tune_for(&mut self, remote: &str) -> bool {
+        let Some(q) = self.qsy.as_mut() else { return true };
+        match q(remote) {
+            Ok(()) => true,
+            Err(e) => {
+                say!("not connecting to {remote}: {e}");
+                false
+            }
+        }
+    }
+
     pub fn new(station: M, host: Host) -> Self {
         Self {
             alive_at: station.now() + ALIVE_EVERY,
@@ -110,6 +133,7 @@ impl<M: Modem> Tnc<M> {
             restart_at: None,
             rx: RxText::default(),
             modulation: String::new(),
+            qsy: None,
             levels: None,
         }
     }
@@ -427,11 +451,14 @@ impl<M: Modem> Tnc<M> {
     fn command(&mut self, c: Command) {
         let idle = self.idle();
         let ok = match c {
-            Command::Connect { mycall, remote } => !self.station.ptt() && self.station.connect(&mycall, &remote, &[]),
+            Command::Connect { mycall, remote } => {
+                !self.station.ptt() && self.tune_for(&remote) && self.station.connect(&mycall, &remote, &[])
+            }
             Command::ConnectVia { mycall, remote, vias } => {
                 M::VIAS
                     && !self.station.ptt()
                     && !vias.contains(&mycall)
+                    && self.tune_for(&remote)
                     && self.station.connect(&mycall, &remote, &vias)
             }
             Command::Mycall(calls) if !idle => {

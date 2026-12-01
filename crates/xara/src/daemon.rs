@@ -66,6 +66,10 @@ struct Args {
     monitor: bool,
     monitor_frames: bool,
     heard: Vec<String>,
+    gateways: Vec<(String, f64)>,
+    /// A file of more gateways (`CALL=KHZ` lines), read again at every call, so an app can change
+    /// it (another band, a new gateway list) while the modem runs.
+    gateway_file: Option<PathBuf>,
 }
 
 fn finite(k: &str, v: &str) -> Result<f64, String> {
@@ -104,6 +108,8 @@ fn defaults() -> Args {
         monitor: false,
         monitor_frames: false,
         heard: Vec::new(),
+        gateways: Vec::new(),
+        gateway_file: None,
     }
 }
 
@@ -156,14 +162,24 @@ fn take(a: &mut Args, k: &str, mut v: impl FnMut() -> Result<String, String>) ->
         "--radio" => a.radio = true,
         "--ptt" => a.ptt = Some(PttSpec::parse(&v()?)?),
         "--ptt-lead-ms" => a.timing.lead = Duration::from_millis(num(k, &v()?)?),
+        "--audio-latency-ms" => a.audio_latency = Duration::from_millis(num(k, &v()?)?),
         "--ptt-tail-ms" => a.timing.tail = Duration::from_millis(num(k, &v()?)?),
         "--ptt-max-s" => a.timing.max_on = Duration::from_secs(num(k, &v()?)?),
-        "--audio-latency-ms" => a.audio_latency = Duration::from_millis(num(k, &v()?)?),
         "--record" => a.record = Some(PathBuf::from(v()?)),
         "--debug-log" => a.debug_log = Some(PathBuf::from(v()?)),
         "--monitor" => a.monitor = true,
         "--monitor-frames" => a.monitor_frames = true,
         "--monitor-call" => a.heard.push(cli::call(&v()?)?),
+        "--gateway" => {
+            let s = v()?;
+            let (call, khz) = s.split_once('=').ok_or(format!("--gateway {s}: expected CALL=KHZ"))?;
+            let khz: f64 = khz.trim().parse().map_err(|_| format!("--gateway {s}: bad frequency"))?;
+            if !(100.0..=1_000_000.0).contains(&khz) {
+                return Err(format!("--gateway {s}: frequency out of range"));
+            }
+            a.gateways.push((call.trim().to_ascii_uppercase(), khz));
+        }
+        "--gateway-file" => a.gateway_file = Some(PathBuf::from(v()?)),
         #[cfg(feature = "registered")]
         "--registered" => a.registered = true,
         #[cfg(not(feature = "registered"))]
@@ -355,6 +371,12 @@ fn lead_samples(a: &Args) -> usize {
     a.timing.lead.as_millis() as usize * (audio::RATE / 1000) as usize
 }
 
+/// Output + input latency of the sound devices, which the station's timing must allow for but
+/// which (unlike PTT lead) is not added to the audio: it is already there in the hardware.
+fn latency_samples(a: &Args) -> usize {
+    a.audio_latency.as_millis() as usize * (audio::RATE / 1000) as usize
+}
+
 fn state_dir(a: &Args) -> Option<PathBuf> {
     let env = std::env::var("STATE_DIRECTORY").ok();
     let dir = a.state_dir.clone().or_else(|| env.and_then(|e| e.split(':').next().map(String::from)))?;
@@ -519,9 +541,16 @@ fn run(
     if backend > 0 {
         say!("audio path adds {} ms (allowed for)", backend * 1000 / audio::RATE as usize);
     }
-    let latency =
-        (a.audio_latency + io.output_latency()).as_millis() as usize * (audio::RATE / 1000) as usize + backend;
-    let opts = Options { drive_db: a.drive_db, tx_latency: (lead_samples(a) + latency) as i64 };
+    let played = io.output_latency().as_millis() as usize * (audio::RATE / 1000) as usize + backend;
+    let latency = latency_samples(a) + played;
+    // PTT stays keyed for the lead and for what the sound system has still to play, not for the rest
+    // of --audio-latency-ms (the radio's switching and the receive path): holding it that long would
+    // leave the station deaf while a quick far end is already answering.
+    let opts = Options {
+        drive_db: a.drive_db,
+        tx_latency: (lead_samples(a) + latency) as i64,
+        ptt_latency: Some((lead_samples(a) + played) as i64),
+    };
     let host = Host::bind(&a.addr, a.port)?;
     let mode = match a.fm {
         Some(bw) => format!("FM {bw:?}"),
@@ -545,7 +574,7 @@ fn run(
             if !a.digi.is_empty() {
                 say!("FM digipeater {}", a.digi);
             }
-            serve(a, io, Tnc::new(station, host), settings, stop, rec)
+            serve(a, io, Tnc::new(station, host).with_qsy(qsy(a)), settings, stop, rec)
         }
         None => {
             let mut cfg = hf::Config {
@@ -555,9 +584,99 @@ fn run(
             cfg.host.registered = a.registered;
             let mut station = station::hf::Station::new(cfg, opts);
             station.set_persistence(a.persistence);
-            serve(a, io, Tnc::new(station, host), settings, stop, rec)
+            serve(a, io, Tnc::new(station, host).with_qsy(qsy(a)), settings, stop, rec)
         }
     }
+}
+
+/// What auto-tune does before calling a station.
+#[derive(Debug, PartialEq)]
+enum Tune {
+    /// Tune to this dial frequency (kHz) for this gateway.
+    To(String, f64),
+    /// A known gateway with no channel to tune to: don't call, for this reason.
+    Refuse(String),
+    /// Not a known gateway: call on the current frequency.
+    Leave,
+}
+
+/// Looks `remote` up in the `--gateway` list first, then in the gateway file's text, by the full
+/// call and by its base call. File lines are `CALL=KHZ`; `CALL=` is a gateway with no channel on
+/// the band the file was made for (named by a `# band NAME` line); `#` starts a comment.
+fn tune_for(remote: &str, gateways: &[(String, f64)], file: Option<&str>) -> Tune {
+    let r = remote.trim().to_ascii_uppercase();
+    let base = r.split('-').next().unwrap_or(&r).to_string();
+    let matches = |c: &str| c == r || c == base;
+    if let Some((call, khz)) = gateways.iter().find(|(c, _)| matches(c)) {
+        return Tune::To(call.clone(), *khz);
+    }
+    let Some(text) = file else { return Tune::Leave };
+    let mut band = String::new();
+    let (mut exact, mut by_base) = (None, None);
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix("# band ") {
+            band = name.trim().to_string();
+        }
+        let Some((call, khz)) = line.split_once('=') else { continue };
+        if line.starts_with('#') {
+            continue;
+        }
+        let call = call.trim().to_ascii_uppercase();
+        let khz = khz.trim();
+        let entry = (call.clone(), if khz.is_empty() { None } else { khz.parse::<f64>().ok() });
+        if call == r && exact.is_none() {
+            exact = Some(entry);
+        } else if call == base && by_base.is_none() {
+            by_base = Some(entry);
+        }
+    }
+    match exact.or(by_base) {
+        Some((call, Some(khz))) if (100.0..=1_000_000.0).contains(&khz) => Tune::To(call, khz),
+        Some((call, _)) if band.is_empty() => Tune::Refuse(format!("no channel for {call} in the gateway list")),
+        Some((call, _)) => Tune::Refuse(format!("no channel for {call} on {band} in the gateway list")),
+        None => Tune::Leave,
+    }
+}
+
+/// Tunes the radio for known gateways (`--gateway CALL=KHZ`, `--gateway-file`) through the rigctld
+/// that keys PTT or a (tr)uSDX's CAT, before the modem calls them. Unknown calls are called on the
+/// current frequency; a known gateway with no channel is not called.
+fn qsy(a: &Args) -> Option<crate::tnc::Qsy> {
+    // Through the rigctld that keys PTT, or a (tr)uSDX's own CAT stream.
+    let rig = match &a.ptt {
+        _ if a.gateways.is_empty() && a.gateway_file.is_none() => return None,
+        Some(PttSpec::Rigctld(addr)) => Some(addr.clone()),
+        Some(PttSpec::Trusdx) => None,
+        _ => return None,
+    };
+    let gateways = a.gateways.clone();
+    let file = a.gateway_file.clone();
+    let what = match &file {
+        Some(f) => format!("{} gateway(s) and {}", gateways.len(), f.display()),
+        None => format!("{} gateway(s)", gateways.len()),
+    };
+    match &rig {
+        Some(addr) => say!("auto-tune for {what} via rigctld at {addr}"),
+        None => say!("auto-tune for {what} over the (tr)uSDX's CAT"),
+    }
+    Some(Box::new(move |remote: &str| {
+        // Read at every call: the app may have chosen another band since the last one
+        let text = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
+        let (call, khz) = match tune_for(remote, &gateways, text.as_deref()) {
+            Tune::To(call, khz) => (call, khz),
+            Tune::Refuse(why) => return Err(why),
+            Tune::Leave => return Ok(()),
+        };
+        let hz = (khz * 1000.0).round() as u64;
+        match &rig {
+            Some(addr) => crate::ptt::rigctld_set_freq(addr, hz),
+            None => crate::audio::trusdx::set_freq(hz, std::time::Duration::from_secs(2)),
+        }
+        .map_err(|e| format!("could not tune to {khz} kHz: {e}"))?;
+        say!("tuned to {khz} kHz for {call}");
+        std::thread::sleep(std::time::Duration::from_millis(300)); // let the radio settle
+        Ok(())
+    }))
 }
 
 fn serve<M: Modem>(
@@ -1082,6 +1201,24 @@ mod tests {
         let r = with_saved(&dir, &kv(&[("record", "yes")]), false).unwrap().record.unwrap();
         assert!(r.starts_with("/var/lib/xara/x") && r.extension().is_some_and(|e| e == "flac"));
         assert_eq!(effective(&c).iter().find(|(k, _)| k == "debug-log").unwrap().1, "yes");
+    }
+
+    #[test]
+    fn auto_tune_uses_the_list_then_the_file() {
+        let list = vec![("W1AW".to_string(), 7100.5)];
+        let file = "# band 40 m\nW1AW=7102.3\nK1ABC=7099.8\nN0GW-10=7101.0\nK1NO=\n";
+        // The --gateway list wins over the file
+        assert_eq!(tune_for("W1AW", &list, Some(file)), Tune::To("W1AW".into(), 7100.5));
+        assert_eq!(tune_for("k1abc", &[], Some(file)), Tune::To("K1ABC".into(), 7099.8));
+        // By the full call, or by the base call
+        assert_eq!(tune_for("N0GW-10", &[], Some(file)), Tune::To("N0GW-10".into(), 7101.0));
+        assert_eq!(tune_for("K1ABC-10", &[], Some(file)), Tune::To("K1ABC".into(), 7099.8));
+        // A gateway with no channel on the band is refused, an unknown station left alone
+        assert_eq!(tune_for("K1NO", &[], Some(file)), Tune::Refuse("no channel for K1NO on 40 m in the gateway list".into()));
+        assert_eq!(tune_for("K9XYZ", &[], Some(file)), Tune::Leave);
+        assert_eq!(tune_for("K9XYZ", &list, None), Tune::Leave);
+        let a = parse(&argv("--call N2CALL --capture c --playback p --gateway-file /x/autotune.txt")).unwrap().unwrap();
+        assert_eq!(a.gateway_file.as_deref(), Some(Path::new("/x/autotune.txt")));
     }
 
     #[test]
