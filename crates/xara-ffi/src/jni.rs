@@ -154,3 +154,15 @@ pub extern "C" fn Java_io_github_x0rro_xara_Native_serialFailed(env: Env, _: JOb
     };
     xara::audio::trusdx::app_failed(&why);
 }
+
+/// Tunes a (tr)uSDX the modem has open to `hz` over its CAT stream and waits for it to confirm:
+/// 0 tuned, 1 no (tr)uSDX open, 2 no confirmation, 3 it reported another frequency.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_io_github_x0rro_xara_Native_trusdxTune(_: Env, _: JObject, hz: i64) -> i32 {
+    match xara::audio::trusdx::set_freq(hz.max(0) as u64, std::time::Duration::from_secs(2)) {
+        Ok(()) => 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotConnected => 1,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => 2,
+        Err(_) => 3,
+    }
+}
