@@ -1,7 +1,15 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// Release signing from a key you keep: android/keystore.properties (git-ignored) with
+// storeFile, storePassword, keyAlias, keyPassword. Without it, release builds use the debug key.
+val keystoreProps = Properties().apply {
+    rootProject.file("keystore.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
 }
 
 android {
@@ -18,10 +26,21 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 
+    signingConfigs {
+        if (keystoreProps.getProperty("storeFile") != null) {
+            create("release") {
+                storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
+                storePassword = keystoreProps.getProperty("storePassword")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 
@@ -32,6 +51,14 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    // Hamlib rig control: the JNI bridge to the prebuilt libhamlib.so in jniLibs (see ../hamlib/README.md)
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     buildFeatures {
@@ -51,6 +78,10 @@ val cargoBuild by tasks.registering(Exec::class) {
 tasks.named("preBuild") { dependsOn(cargoBuild) }
 
 dependencies {
+    // USB serial adapters (CP210x/Digirig, FTDI, CH34x, CDC-ACM/QMX) for Hamlib rig control (MIT)
+    implementation("com.github.mik3y:usb-serial-for-android:3.11.0") {
+        exclude(group = "org.jetbrains.kotlin") // plain Java; keep the app's own Kotlin stdlib
+    }
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
     implementation(composeBom)
     implementation("androidx.activity:activity-compose:1.9.3")
@@ -59,6 +90,4 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.core:core-ktx:1.15.0")
-    // USB serial adapters (the (tr)uSDX's CH340) through Android's USB host API.
-    implementation("com.github.mik3y:usb-serial-for-android:3.8.0")
 }

@@ -12,7 +12,6 @@ import com.hoho.android.usbserial.driver.UsbSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import com.hoho.android.usbserial.util.SerialInputOutputManager
-import java.util.concurrent.Executors
 
 /**
  * A (tr)uSDX's USB serial port, carrying both its CAT and its audio (`--audio trusdx --capture
@@ -80,7 +79,7 @@ object TrusdxPort {
             override fun onRunError(e: Exception) {
                 if (open) Native.serialFailed(e.message ?: "read failed")
             }
-        }).also { Executors.newSingleThreadExecutor().submit(it) }
+        }).also { it.start() } // usb-serial-for-android 3.9+: the manager runs its own thread
         writer = Thread({
             val buf = ByteArray(4096)
             while (open) {

@@ -360,6 +360,24 @@ impl Rigctld {
     }
 }
 
+/// Sets the radio's dial frequency through rigctld (`F HZ`), on its own short connection, and
+/// waits for `RPRT 0`; used to tune for a gateway before calling it.
+pub fn rigctld_set_freq(addr: &str, hz: u64) -> io::Result<()> {
+    let a = addr.to_socket_addrs()?.next().ok_or_else(|| io::Error::other(format!("{addr}: no address")))?;
+    let mut w = TcpStream::connect_timeout(&a, Duration::from_secs(2))?;
+    w.set_read_timeout(Some(Duration::from_secs(3)))?;
+    w.set_write_timeout(Some(Duration::from_secs(1)))?;
+    let mut r = BufReader::new(w.try_clone()?);
+    w.write_all(format!("F {hz}\n").as_bytes())?;
+    let mut l = String::new();
+    r.read_line(&mut l)?;
+    match l.trim() {
+        "RPRT 0" => Ok(()),
+        "" => Err(io::Error::other(format!("rigctld {addr}: no answer"))),
+        other => Err(io::Error::other(format!("rigctld {addr}: {other}"))),
+    }
+}
+
 impl Ptt for Rigctld {
     fn set(&mut self, on: bool) -> io::Result<()> {
         let l = self.exchange(if on { b"T 1\n" } else { b"T 0\n" }).inspect_err(|_| self.link = None)?;

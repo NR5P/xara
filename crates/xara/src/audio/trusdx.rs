@@ -39,6 +39,37 @@ pub fn set_keyed(on: bool) {
     KEYED.store(on, Ordering::SeqCst);
 }
 
+/// CAT commands for the radio, sent between audio while it receives (keyed, a command would have
+/// to interrupt the transmitted samples), and the last frequency it reported.
+struct Cat {
+    open: bool,
+    out: Vec<u8>,
+    freq: Option<u64>,
+}
+
+static CAT: Mutex<Cat> = Mutex::new(Cat { open: false, out: Vec::new(), freq: None });
+static CAT_REPLY: Condvar = Condvar::new();
+
+fn cat() -> MutexGuard<'static, Cat> {
+    CAT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Tunes the (tr)uSDX to `hz` through its CAT stream and waits until it reports that frequency.
+pub fn set_freq(hz: u64, wait: Duration) -> io::Result<()> {
+    let mut c = cat();
+    if !c.open {
+        return Err(io::Error::new(io::ErrorKind::NotConnected, "the (tr)uSDX is not open"));
+    }
+    c.freq = None;
+    c.out.extend_from_slice(trusdx::set_freq(hz).as_bytes());
+    let (c, _) = CAT_REPLY.wait_timeout_while(c, wait, |c| c.freq != Some(hz)).unwrap_or_else(PoisonError::into_inner);
+    match c.freq {
+        Some(f) if f == hz => Ok(()),
+        Some(f) => Err(io::Error::other(format!("the (tr)uSDX reports {f} Hz"))),
+        None => Err(io::Error::new(io::ErrorKind::TimedOut, "the (tr)uSDX did not confirm the frequency")),
+    }
+}
+
 #[derive(Default)]
 struct Rx {
     codec: Codec,
@@ -63,8 +94,13 @@ impl Shared {
         let mut rx = self.lock();
         let Rx { codec, pcm, heard, .. } = &mut *rx;
         let before = pcm.len();
-        for cat in codec.receive(bytes, pcm) {
-            say!("truSDX: {cat}");
+        for reply in codec.receive(bytes, pcm) {
+            if let Some(hz) = trusdx::reported_freq(&reply) {
+                cat().freq = Some(hz);
+                CAT_REPLY.notify_all();
+            } else {
+                say!("truSDX: {reply}");
+            }
         }
         if pcm.len() > before {
             *heard = Some(Instant::now());
@@ -268,6 +304,7 @@ impl TrusdxIo {
         set_keyed(false);
         let mut io = Self { shared, port, tx: Codec::new(), radio, reader, due: None, asked: Instant::now() };
         io.port.write(trusdx::START)?;
+        *cat() = Cat { open: radio, out: Vec::new(), freq: None };
         Ok(io)
     }
 
@@ -308,7 +345,13 @@ impl Audio for TrusdxIo {
         drop(rx);
         if quiet && !keyed && self.asked.elapsed() > RESTART {
             self.asked = Instant::now();
-            self.port.write(trusdx::START)?;
+            self.port.write(trusdx::REARM)?;
+        }
+        if !keyed {
+            let out = std::mem::take(&mut cat().out);
+            if !out.is_empty() {
+                self.port.write(&out)?;
+            }
         }
         Ok(())
     }
@@ -330,6 +373,8 @@ impl Audio for TrusdxIo {
 impl Drop for TrusdxIo {
     fn drop(&mut self) {
         set_keyed(false);
+        cat().open = false;
+        CAT_REPLY.notify_all();
         let _ = self.port.write(trusdx::STOP);
         self.shared.closed.store(true, Ordering::SeqCst);
         if let Port::App = self.port {
@@ -376,15 +421,46 @@ mod tests {
         io.write(&quiet).unwrap();
         io.write(&x).unwrap();
         let sent = app_take(4096, Duration::ZERO);
-        assert!(sent.starts_with(b"TX0;US") && sent.len() > 100);
+        assert!(sent.starts_with(b"TX0;") && sent.len() > 100);
         set_keyed(false);
         io.write(&quiet).unwrap();
-        assert_eq!(app_take(4096, Duration::ZERO), b";RX;");
+        assert_eq!(app_take(4096, Duration::ZERO), trusdx::UNKEY);
         // Audio before PTT is on keys the radio at once, so no frame loses its start.
         io.write(&x).unwrap();
-        assert!(app_take(4096, Duration::ZERO).starts_with(b"TX0;US"));
+        assert!(app_take(4096, Duration::ZERO).starts_with(b"TX0;"));
         io.write(&quiet).unwrap();
-        assert_eq!(app_take(4096, Duration::ZERO), b";RX;");
+        assert_eq!(app_take(4096, Duration::ZERO), trusdx::UNKEY);
+
+        // Tuning: the command goes out between received audio, and the radio's FA reply confirms it.
+        let tune = thread::spawn(|| set_freq(7_100_500, Duration::from_secs(2)));
+        let mut sent = Vec::new();
+        for _ in 0..50 {
+            io.read(&mut x).unwrap();
+            sent.extend(app_take(4096, Duration::ZERO));
+            if sent.ends_with(b"FA;") {
+                break;
+            }
+        }
+        assert_eq!(sent, trusdx::set_freq(7_100_500).as_bytes());
+        app_received(b";FA00007100500;US\x80\x80");
+        assert!(tune.join().unwrap().is_ok());
+        // No reply: the tune fails, so the modem does not call.
+        let e = set_freq(7_099_800, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        io.read(&mut x).unwrap();
+        app_take(4096, Duration::ZERO);
+        // Nothing is slipped into a transmission.
+        set_keyed(true);
+        io.write(&x).unwrap();
+        let tune = thread::spawn(|| set_freq(7_100_000, Duration::from_millis(150)));
+        thread::sleep(Duration::from_millis(30));
+        io.read(&mut x).unwrap();
+        assert!(!app_take(4096, Duration::ZERO).windows(2).any(|w| w == b"FA"), "no CAT while keyed");
+        assert!(tune.join().unwrap().is_err());
+        set_keyed(false);
+        io.write(&quiet).unwrap();
+        cat().out.clear();
+        app_take(4096, Duration::ZERO);
 
         // A block with no radio audio is silence, on time.
         let t = Instant::now();

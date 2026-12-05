@@ -76,6 +76,7 @@ object Modem {
         handle = 0L
         status.value = "Stopping…"
         val code = withContext(Dispatchers.IO) { Native.stop(h).also { TrusdxPort.close() } }
+        RigControl.disconnect() // the modem released PTT on stop; also close the radio
         drainLog()
         running.value = false
         val why = _log.value.lastOrNull { it.startsWith("xara: ") }?.removePrefix("xara: ") ?: "see Log"
@@ -83,8 +84,18 @@ object Modem {
         ModemService.instance?.stopSelf()
     }
 
+    private val LAST_GATEWAY = Regex("""tuned to [0-9.]+ kHz for (\S+)$|not connecting to (\S+): no channel""")
+    @Volatile var lastGateway = ""
+
     private fun drainLog() {
         val got = generateSequence { Native.nextLog() }.toList()
+        // Remember the gateway auto-tune last worked for, so a band button can retune for it at once
+        got.forEach { line ->
+            LAST_GATEWAY.find(line)?.let { m ->
+                lastGateway = m.groupValues.drop(1).first { it.isNotEmpty() }.uppercase()
+                ModemService.instance?.let { Prefs(it).lastGateway = lastGateway }
+            }
+        }
         if (got.isNotEmpty()) _log.value = (_log.value + got).takeLast(2000)
         val rx = generateSequence { Native.nextReceived() }.joinToString("")
         if (rx.isNotEmpty()) _received.value = (_received.value + rx).takeLast(200_000)
@@ -118,6 +129,34 @@ class ModemService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_BAND) {
+            // A band button on the notification: auto-tune uses this band from the next call
+            val band = intent.getStringExtra(EXTRA_BAND) ?: return START_NOT_STICKY
+            Prefs(this).autoBand = band
+            GatewayList.writeTuneFile(this, band)
+            getSystemService(NotificationManager::class.java).notify(1, notification())
+            // Tune at once, for the gateway last called, so the radio shows the band and can be listened on
+            kotlin.concurrent.thread(name = "band") {
+                val said = GatewayList.retune(this, band)
+                android.os.Handler(mainLooper).post {
+                    android.widget.Toast.makeText(this, said, android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_TUNE) {
+            // A Tune button on the notification: retune without leaving the Winlink client
+            val hz = intent.getDoubleExtra(EXTRA_HZ, 0.0)
+            if (hz > 0) kotlin.concurrent.thread(name = "tune") {
+                val err = RigControl.tuneAny(hz)
+                android.os.Handler(mainLooper).post {
+                    android.widget.Toast.makeText(
+                        this, err?.let { "Not tuned: $it" } ?: "Tuned to %.1f kHz".format(hz / 1000), android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+            return START_NOT_STICKY
+        }
         val trusdx = intent?.getBooleanExtra(TRUSDX, false) == true
         // A (tr)uSDX sends its audio over USB serial; nothing is recorded from a microphone.
         val type = if (trusdx) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -140,17 +179,39 @@ class ModemService : Service() {
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
         )
-        return Notification.Builder(this, CHANNEL)
+        val b = Notification.Builder(this, CHANNEL)
             .setContentTitle("xara is running")
             .setContentText("The modem is listening and may transmit.")
             .setSmallIcon(android.R.drawable.stat_sys_speakerphone)
             .setContentIntent(open)
             .setOngoing(true)
-            .build()
+        val p = Prefs(this)
+        val canTune = p.ptt == Ptt.HAMLIB.name || p.hookup == Hookup.TRUSDX.name
+        if (canTune && p.autoBand != GatewayList.AUTO_OFF && GatewayList.tuneFile(this).exists()) {
+            // Band buttons: change the auto-tune band without leaving the Winlink client
+            b.setContentText("Auto-tune on ${p.autoBand}: calls to a listed gateway tune the radio first.")
+            GatewayList.QUICK_BANDS.forEachIndexed { i, band ->
+                val pick = Intent(this, ModemService::class.java).setAction(ACTION_BAND).putExtra(EXTRA_BAND, band)
+                val pi = PendingIntent.getService(this, 200 + i, pick, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                b.addAction(Notification.Action.Builder(null, if (band == p.autoBand) "● $band" else band, pi).build())
+            }
+        } else if (canTune) {
+            // Up to three Tune buttons for the saved gateways (with Hamlib rig control or a (tr)uSDX)
+            parseGateways(p.gateways).distinctBy { it.second }.take(3).forEachIndexed { i, (call, khz) ->
+                val tune = Intent(this, ModemService::class.java).setAction(ACTION_TUNE).putExtra(EXTRA_HZ, khz * 1000)
+                val pi = PendingIntent.getService(this, 100 + i, tune, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                b.addAction(Notification.Action.Builder(null, "$call $khz", pi).build())
+            }
+        }
+        return b.build()
     }
 
     companion object {
         const val ARGS = "args"
+        const val ACTION_TUNE = "io.github.x0rro.xara.TUNE"
+        const val EXTRA_HZ = "hz"
+        const val ACTION_BAND = "io.github.x0rro.xara.BAND"
+        const val EXTRA_BAND = "band"
         const val TRUSDX = "trusdx"
         private const val CHANNEL = "modem"
         var instance: ModemService? = null

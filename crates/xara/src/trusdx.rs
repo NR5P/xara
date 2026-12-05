@@ -4,8 +4,12 @@
 //! DL2MAN documents the extension, and the PE1NNZ / DL2MAN firmware implements it: `UA0;`
 //! stops streaming, `UA1;` streams with the speaker on, `UA2;` with it off. Received audio
 //! follows `US` as unsigned 8-bit samples at 7825 Hz until `;`, with CAT replies between a
-//! `;` and the next `US`. `TX0;` keys, then `US` and 8-bit samples at 11520 Hz, and `;RX;`
+//! `;` and the next `US`. `TX0;` keys, then bare 8-bit samples at 11520 Hz follow, and `;RX;`
 //! unkeys. A sample is never `;`: the radio sends 0x3C for it, and hosts send 0x3A.
+//!
+//! As in SQ3SWF's reference script (olgierd/trusdx-audio) and JS8Call's Android port, which was
+//! tested on a radio: no `US` before transmitted samples, and `;RX;` is sent more than once, since
+//! a radio that misses it keeps transmitting.
 
 use std::collections::VecDeque;
 
@@ -16,10 +20,30 @@ pub const RX_RATE: u32 = 7825;
 pub const TX_RATE: u32 = 11520;
 /// 8N1 at this rate carries exactly the 11520 bytes a second transmit audio needs.
 pub const BAUD: u32 = 115_200;
-/// Streaming with the radio's speaker off: the modem is listening, nobody else needs to.
-pub const START: &[u8] = b"UA2;";
-pub const STOP: &[u8] = b";RX;UA0;";
+/// On opening: USB mode (VARA's carriers need SSB, not CW or AM), then streaming with the radio's
+/// speaker off: the modem is listening, nobody else needs to.
+pub const START: &[u8] = b"MD2;UA2;";
+/// Asks again for the audio stream when it has gone quiet, without touching the mode.
+pub const REARM: &[u8] = b"UA2;";
+/// Unkeys; repeated, because a radio that misses it keeps transmitting.
+pub const UNKEY: &[u8] = b";RX;;RX;;RX;";
+pub const STOP: &[u8] = b";RX;;RX;;RX;UA0;";
 const SILENCE: u8 = 0x80;
+
+/// Sets VFO A to `hz` and asks it back, so the reply confirms the radio took it. Sent between
+/// audio while receiving; the leading `;` ends any partial command.
+pub fn set_freq(hz: u64) -> String {
+    format!(";FA{hz:011};FA;")
+}
+
+/// The frequency in a CAT reply such as `FA00007100500;`.
+pub fn reported_freq(reply: &str) -> Option<u64> {
+    let digits = reply.strip_prefix("FA")?.strip_suffix(';')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
 const CAT_MAX: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -104,19 +128,19 @@ impl Codec {
         self.keyed
     }
 
-    /// Bytes for the radio carrying `pcm` (at the modem's rate): nothing while unkeyed, `TX0;US`
-    /// when `keyed` rises, then samples, and `;RX;` when it falls.
+    /// Bytes for the radio carrying `pcm` (at the modem's rate): nothing while unkeyed, `TX0;`
+    /// when `keyed` rises, then samples, and [`UNKEY`] when it falls.
     pub fn send(&mut self, pcm: &[i16], keyed: bool) -> Vec<u8> {
         let mut out = Vec::new();
         if keyed && !self.keyed {
             self.to_radio = resampler(RATE, TX_RATE);
-            out.extend_from_slice(b"TX0;US");
+            out.extend_from_slice(b"TX0;");
         }
         if keyed {
             let x: Vec<f64> = pcm.iter().map(|&s| sample(s)).collect();
             out.extend(self.to_radio.process(&x).into_iter().map(byte));
         } else if self.keyed {
-            out.extend_from_slice(b";RX;");
+            out.extend_from_slice(UNKEY);
         }
         self.keyed = keyed;
         out
@@ -144,6 +168,19 @@ mod tests {
     }
 
     #[test]
+    fn frequency_commands_and_replies() {
+        assert_eq!(set_freq(7_100_500), ";FA00007100500;FA;");
+        assert_eq!(reported_freq("FA00007100500;"), Some(7_100_500));
+        assert_eq!(reported_freq("FA;"), None);
+        assert_eq!(reported_freq("FR0;"), None);
+        // A reply between bursts of received audio comes out whole.
+        let mut c = Codec::new();
+        let mut pcm = VecDeque::new();
+        assert_eq!(c.receive(b"US\x80\x81;FA00014105000;US\x82", &mut pcm), ["FA00014105000;"]);
+        assert_eq!(reported_freq("FA00014105000;"), Some(14_105_000));
+    }
+
+    #[test]
     fn received_audio_is_upsampled_to_the_modem_rate() {
         let mut c = Codec::new();
         let mut pcm = VecDeque::new();
@@ -164,12 +201,12 @@ mod tests {
         let mut c = Codec::new();
         assert!(c.send(&[0; 480], false).is_empty());
         let on = c.send(&[i16::MAX / 2; 4800], true);
-        assert!(on.starts_with(b"TX0;US"));
-        assert!(!on[6..].contains(&b';'));
-        let n = on.len() - 6;
+        assert!(on.starts_with(b"TX0;") && on[4] != b'U', "bare samples follow TX0;");
+        assert!(!on[4..].contains(&b';'));
+        let n = on.len() - 4;
         assert!((1100..=1152).contains(&n), "{n} bytes for 100 ms");
         assert!(c.send(&[0; 480], true).len() > 100);
-        assert_eq!(c.send(&[0; 480], false), b";RX;");
+        assert_eq!(c.send(&[0; 480], false), UNKEY);
         assert!(c.send(&[0; 480], false).is_empty());
         assert_eq!(byte(f64::from(b';' as i32 - 128) / 128.0), b':');
     }

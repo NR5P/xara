@@ -36,13 +36,15 @@ pub struct TxScheduler {
     hold_until: Time,
     ptt: bool,
     latency: Time,
+    unkey_delay: Time,
     unkey: Option<Unkey>,
     tune: Option<(Vec<f64>, usize)>,
 }
 
 impl TxScheduler {
-    pub fn new(latency: Time) -> Self {
-        Self { latency, ..Self::default() }
+    /// `latency`: until the far end has heard a burst; `unkey_delay`: how long PTT outlasts it.
+    pub fn new(latency: Time, unkey_delay: Time) -> Self {
+        Self { latency, unkey_delay, ..Self::default() }
     }
 
     pub fn latency(&self) -> Time {
@@ -113,11 +115,11 @@ impl TxScheduler {
     }
 
     fn unkey_at(&mut self, end: Time, reports: &mut VecDeque<Report>, mark: usize) {
-        if self.latency == 0 {
+        if self.unkey_delay == 0 {
             self.ptt = false;
             reports.insert(mark, Report::Ptt(false));
         } else {
-            self.unkey = Some(Unkey { at: end + self.latency, ready: mark });
+            self.unkey = Some(Unkey { at: end + self.unkey_delay, ready: mark });
         }
     }
 

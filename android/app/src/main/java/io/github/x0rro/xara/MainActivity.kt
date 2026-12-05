@@ -17,6 +17,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -57,6 +59,7 @@ import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -181,16 +184,38 @@ fun ModemScreen() {
     var mode by remember { mutableStateOf(Mode.valueOf(prefs.mode)) }
     var ptt by remember { mutableStateOf(Ptt.valueOf(prefs.ptt)) }
     var rigctld by remember { mutableStateOf(prefs.rigctld) }
+    var rigModel by remember { mutableStateOf(prefs.rigModel.toString()) }
+    var rigBaud by remember { mutableStateOf(prefs.rigBaud.toString()) }
+    var lead by remember { mutableIntStateOf(prefs.pttLeadMs) }
+    var pttRts by remember { mutableStateOf(prefs.rigPttRts) }
+    var picking by remember { mutableStateOf(false) }
+    var rigLabel by remember { mutableStateOf("") }
+    LaunchedEffect(rigModel, ptt) {
+        if (ptt == Ptt.HAMLIB) rigLabel = withContext(Dispatchers.IO) {
+            HamlibModels.all(); HamlibModels.label(rigModel.toIntOrNull() ?: 0)
+        }
+    }
+    if (picking) RadioPicker({ picking = false }) { id ->
+        rigModel = id.toString()
+        rigBaud = HamlibModels.baudFor(id, rigBaud.toIntOrNull() ?: 38400).toString()
+        if (id == RadioPreset.QMX_MODEL) pttRts = false // the QMX keys over CAT, not RTS
+        picking = false
+    }
+    val rigStatus by RigControl.status.collectAsState()
+    val rigConnected by RigControl.connected.collectAsState()
+    var tuneKhz by remember { mutableStateOf("") }
     var drive by remember { mutableIntStateOf(prefs.driveDb) }
+    var latency by remember { mutableIntStateOf(prefs.audioLatencyMs) }
     var lan by remember { mutableStateOf(prefs.lan) }
     var uiControl by remember { mutableStateOf(prefs.uiControl) }
     var allowBuiltIn by remember { mutableStateOf(prefs.allowBuiltIn) }
     var monitor by remember { mutableStateOf(prefs.monitor) }
+    var registered by remember { mutableStateOf(prefs.registered) }
+    var gateways by remember { mutableStateOf(prefs.gateways) }
     var monitorFrames by remember { mutableStateOf(prefs.monitorFrames) }
     var monitorCalls by remember { mutableStateOf(prefs.monitorCalls) }
     var debugLog by remember { mutableStateOf(prefs.debugLog) }
     var recordAudio by remember { mutableStateOf(prefs.recordAudio) }
-    var registered by remember { mutableStateOf(prefs.registered) }
     var hookup by remember { mutableStateOf(Hookup.valueOf(prefs.hookup)) }
     val serialPorts = rememberSerialPorts(context)
     var problem by remember { mutableStateOf<String?>(null) }
@@ -209,11 +234,20 @@ fun ModemScreen() {
 
     val start = {
         prefs.call = call; prefs.mode = mode.name; prefs.ptt = ptt.name; prefs.rigctld = rigctld
-        prefs.driveDb = drive; prefs.lan = lan; prefs.uiControl = uiControl; prefs.allowBuiltIn = allowBuiltIn
+        prefs.rigModel = rigModel.toIntOrNull() ?: 1022; prefs.rigBaud = rigBaud.toIntOrNull() ?: 38400; prefs.pttLeadMs = lead; prefs.rigPttRts = pttRts
+        prefs.driveDb = drive; prefs.audioLatencyMs = latency; prefs.lan = lan; prefs.uiControl = uiControl; prefs.allowBuiltIn = allowBuiltIn
         prefs.capture = capture; prefs.playback = playback
         prefs.monitor = monitor; prefs.monitorFrames = monitorFrames; prefs.monitorCalls = monitorCalls
-        prefs.debugLog = debugLog; prefs.recordAudio = recordAudio; prefs.registered = registered
+        prefs.registered = registered; prefs.gateways = gateways
+        prefs.debugLog = debugLog; prefs.recordAudio = recordAudio
         prefs.hookup = hookup.name
+        // Hamlib: set radio, PTT and audio from the interface that is plugged in (as the Winlink icon does)
+        if (hookup == Hookup.SOUND_CARD && ptt == Ptt.HAMLIB) RigControl.adapters(context).firstOrNull()?.let { dev ->
+            if (RadioPreset.apply(context, prefs, dev)) {
+                rigModel = prefs.rigModel.toString(); pttRts = prefs.rigPttRts
+                capture = prefs.capture; playback = prefs.playback
+            }
+        }
         val builtIn = listOfNotNull(inputs.find { it.id == capture }, outputs.find { it.id == playback }).filter { it.builtIn }
         problem = when {
             hookup == Hookup.TRUSDX -> if (serialPorts.isEmpty()) "No USB serial adapter found. Plug in the (tr)uSDX." else null
@@ -226,6 +260,11 @@ fun ModemScreen() {
             val driver = TrusdxPort.drivers(context).first()
             TrusdxPort.requestPermission(context, driver.device) { granted ->
                 if (granted) Modem.start(context, prefs.config()) else problem = "USB access to the (tr)uSDX was not given."
+            }
+        } else if (problem == null && ptt == Ptt.HAMLIB) {
+            // Open the radio (and its rigctld) first; the modem keys PTT through it
+            RigControl.connect(context, prefs.rigModel, prefs.rigBaud, prefs.rigPttRts) { err ->
+                if (err == null) Modem.start(context, prefs.config()) else problem = err
             }
         } else if (problem == null) {
             if (debugLog) {
@@ -258,6 +297,7 @@ fun ModemScreen() {
                     onClick = {
                         if (running) {
                             Modem.stop(context)
+                            RigControl.disconnect()
                         } else {
                             val need = listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
                             // A (tr)uSDX's audio comes over USB serial, so it needs no microphone access.
@@ -287,7 +327,13 @@ fun ModemScreen() {
             TextButton({ drive = (drive - 1).coerceAtLeast(-30) }, enabled = editable) { Text("−") }
             TextButton({ drive = (drive + 1).coerceAtMost(0) }, enabled = editable) { Text("+") }
         }
-        Toggle("High Speed", registered, editable) { registered = it }
+        Toggle("High Speed", registered, editable) { registered = it; prefs.registered = it }
+        Note("Off by default. Only with a registered copy of VARA: the faster registered speed levels.")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Audio latency  $latency ms", Modifier.weight(1f))
+            TextButton({ latency = (latency - 50).coerceAtLeast(0) }, enabled = editable) { Text("−") }
+            TextButton({ latency = (latency + 50).coerceAtMost(1000) }, enabled = editable) { Text("+") }
+        }
 
         Section("Radio")
         Choice("Connection", Hookup.entries, hookup, { it.label }, editable) { hookup = it }
@@ -296,12 +342,49 @@ fun ModemScreen() {
             Note(
                 "The (tr)uSDX sends and receives its audio as data on its USB serial (CAT) port, so no sound card " +
                     "or microphone is used, and xara keys it over CAT. It needs the DL2MAN / PE1NNZ firmware with " +
-                    "CAT streaming. Its speaker stays off while xara streams.",
+                    "CAT streaming. Its speaker stays off while xara streams. xara tunes it over the same CAT stream " +
+                    "(auto-tune and the Tune box). Experimental: not yet tested with a real (tr)uSDX.",
             )
+            // It waits for the radio to confirm, so off the main thread
+            if (running) TuneBox(tuneKhz, { tuneKhz = it }) { hz ->
+                kotlin.concurrent.thread(name = "tune") { RigControl.tuneAny(hz)?.let { problem = it } }
+            }
         } else {
             Choice("Audio in", inputs, inputs.find { it.id == capture }, { it?.label ?: "none" }, editable) { capture = it?.id ?: 0 }
             Choice("Audio out", outputs, outputs.find { it.id == playback }, { it?.label ?: "none" }, editable) { playback = it?.id ?: 0 }
-            Choice("PTT", Ptt.entries, ptt, { if (it == Ptt.VOX) "VOX" else "rigctld (network CAT)" }, editable) { ptt = it }
+            Choice("PTT", Ptt.entries, ptt, { it.label }, editable) { ptt = it }
+            if (ptt == Ptt.HAMLIB) {
+                OutlinedButton({ picking = true }, Modifier.fillMaxWidth(), enabled = editable) {
+                    Text(if (rigLabel.isEmpty()) "Choose your radio…" else rigLabel)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        rigModel, { rigModel = it.filter(Char::isDigit) }, Modifier.weight(1f), enabled = editable,
+                        label = { Text("Hamlib model") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    )
+                    OutlinedTextField(
+                        rigBaud, { rigBaud = it.filter(Char::isDigit) }, Modifier.weight(1f), enabled = editable,
+                        label = { Text("Baud") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    )
+                }
+                Toggle("Key PTT with the RTS line (Digirig)", pttRts, editable) { pttRts = it }
+                Note(
+                    "Pick your radio from Hamlib's list, or type its model number. With RTS on, PTT uses the " +
+                        "interface's RTS line like a Digirig cable expects; off, PTT is a CAT command (some radios " +
+                        "then transmit from the mic jack).",
+                )
+                Text(rigStatus, style = MaterialTheme.typography.bodySmall)
+                if (rigConnected) TuneBox(tuneKhz, { tuneKhz = it }) { hz -> RigControl.tune(hz)?.let { problem = it } }
+            }
+            if (ptt != Ptt.VOX) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("PTT lead  $lead ms", Modifier.weight(1f))
+                    TextButton({ lead = (lead - 50).coerceAtLeast(0) }, enabled = editable) { Text("−") }
+                    TextButton({ lead = (lead + 50).coerceAtMost(1000) }, enabled = editable) { Text("+") }
+                }
+            }
             if (ptt == Ptt.RIGCTLD) {
                 OutlinedTextField(
                     rigctld, { rigctld = it }, Modifier.fillMaxWidth(), enabled = editable, label = { Text("rigctld host:port") },
@@ -314,6 +397,28 @@ fun ModemScreen() {
                     "with the toggle off, xara will not start on the phone's own speaker or mic. Key the radio with VOX " +
                     "or rigctld.",
             )
+        }
+
+        if (hookup == Hookup.TRUSDX || ptt != Ptt.VOX) {
+            Section("Gateways (auto-tune)")
+            OutlinedTextField(
+                gateways, { gateways = it.uppercase() }, Modifier.fillMaxWidth(), enabled = editable,
+                label = { Text("Gateway = dial kHz, comma separated") }, placeholder = { Text("W1AW=7100.5, K1ABC=7099.8") },
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters, autoCorrectEnabled = false),
+            )
+            Note(
+                "When your Winlink client calls one of these, xara tunes the radio to its dial frequency first " +
+                    "(over CAT). If the radio does not take the frequency, xara does not call. They also show as " +
+                    "Tune buttons on xara's notification.",
+            )
+        }
+
+        GatewaysOffline(prefs, canTune = hookup == Hookup.TRUSDX || ptt != Ptt.VOX, editable = editable) { entry ->
+            // One frequency per gateway: a new pick replaces that gateway's old one
+            val call = entry.substringBefore('=')
+            gateways = (parseGateways(gateways).filter { it.first != call }.map { "${it.first}=${it.second}" } + entry)
+                .joinToString(", ")
+            prefs.gateways = gateways
         }
 
         Section("Receive")
@@ -475,4 +580,134 @@ fun LogActions() {
         context.startActivity(Intent.createChooser(send, "Share log"))
     }) { Text("Share") }
     TextButton({ Modem.clearLog() }) { Text("Clear") }
+}
+
+/** A dial frequency field and a Tune button; [tune] gets the frequency in Hz. */
+@Composable
+private fun TuneBox(khz: String, onKhz: (String) -> Unit, tune: (Double) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            khz, { onKhz(it.filter { ch -> ch.isDigit() || ch == '.' }) }, Modifier.weight(1f),
+            label = { Text("Dial frequency (kHz)") }, singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        )
+        Button({ khz.toDoubleOrNull()?.times(1000)?.let(tune) }) { Text("Tune") }
+    }
+}
+
+private val BANDS: List<Pair<String, ClosedFloatingPointRange<Double>?>> = listOf("Any band" to null) + GatewayList.BANDS
+
+/**
+ * The RMS gateway list kept on the phone: download it (openRMS Atlas) or import a Winlink-format
+ * file while online, then pick gateways from it with no internet. [add] gets a `CALL=kHz` entry.
+ */
+@Composable
+private fun GatewaysOffline(prefs: Prefs, canTune: Boolean, editable: Boolean, add: (String) -> Unit) {
+    val context = LocalContext.current
+    var version by remember { mutableIntStateOf(0) } // bumped when a new list is saved
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+    var grid by remember { mutableStateOf(prefs.grid) }
+    var band by remember { mutableStateOf(BANDS[3]) } // 40 m
+    val channels = remember(version) { GatewayList.channels(context) }
+    val at = remember(version) { GatewayList.savedAt(context) }
+    val from = remember(version) { GatewayList.savedFrom(context) }
+
+    fun saved(result: Result<Int>) {
+        busy = false
+        result.onSuccess {
+            version++
+            message = "Saved $it VARA HF channels."
+            if (prefs.autoBand != GatewayList.AUTO_OFF) GatewayList.writeTuneFile(context, prefs.autoBand)
+        }
+            .onFailure { message = "Not updated: ${it.message}. The saved list is kept." }
+    }
+
+    val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = true
+        kotlin.concurrent.thread(name = "rms-import") {
+            val r = runCatching {
+                val input = context.contentResolver.openInputStream(uri) ?: throw IllegalStateException("could not open the file")
+                val name = context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: "a file"
+                GatewayList.import(context, input, name)
+            }
+            android.os.Handler(android.os.Looper.getMainLooper()).post { saved(r) }
+        }
+    }
+
+    Section("RMS gateways (offline list)")
+    Text(
+        if (at == 0L) "No list saved yet."
+        else "List from ${java.text.DateFormat.getDateInstance().format(java.util.Date(at))} ($from) · ${channels.size} VARA HF channels",
+        style = MaterialTheme.typography.bodyMedium,
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton({
+            busy = true; message = "Downloading…"
+            kotlin.concurrent.thread(name = "rms-download") {
+                val r = runCatching { GatewayList.download(context) }
+                android.os.Handler(android.os.Looper.getMainLooper()).post { saved(r) }
+            }
+        }, enabled = !busy) { Text("Download") }
+        OutlinedButton({ importer.launch(arrayOf("application/json", "text/plain", "application/octet-stream", "*/*")) }, enabled = !busy) {
+            Text("Import file")
+        }
+    }
+    message?.let { Note(it) }
+    OutlinedTextField(
+        grid, { grid = it.uppercase().take(6); prefs.grid = grid }, Modifier.fillMaxWidth(),
+        label = { Text("Your grid square") }, placeholder = { Text("FN42ab") }, singleLine = true,
+        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters, autoCorrectEnabled = false),
+    )
+    if (canTune && channels.isNotEmpty()) {
+        var autoBand by remember { mutableStateOf(prefs.autoBand) }
+        Choice("Auto-tune band", listOf(GatewayList.AUTO_OFF) + GatewayList.BANDS.map { it.first }, autoBand, { it }, true) {
+            autoBand = it
+            prefs.autoBand = it
+            val n = GatewayList.writeTuneFile(context, it)
+            message = if (it == GatewayList.AUTO_OFF) "Auto-tune only for the gateways listed above." else "Auto-tune on $it: $n gateways have a channel there."
+            if (it != GatewayList.AUTO_OFF && Modem.running.value) {
+                val band = it
+                kotlin.concurrent.thread(name = "band") { message = GatewayList.retune(context, band) }
+            }
+        }
+        Note(
+            "With a band chosen, calling any gateway in the saved list tunes the radio to its channel on that band " +
+                "first (your own list above still wins). A gateway with no channel on the band is not called. " +
+                "Change band from xara's notification without leaving your Winlink client; it applies from the next call.",
+        )
+    }
+    Choice("Band", BANDS, band, { it.first }, true) { band = it }
+    val near = remember(channels, grid, band) {
+        GatewayList.nearest(channels.filter { c -> band.second?.contains(c.dialKhz) ?: true }, grid, 12)
+    }
+    when {
+        channels.isEmpty() -> {}
+        GatewayList.gridCenter(grid) == null -> Note("Enter your grid square to see the nearest gateways.")
+        near.isEmpty() -> Note("No gateways on this band in the saved list.")
+        else -> near.forEach { (c, km) ->
+            val stale = if (c.hoursSinceStatus > 24) " · last report ${c.hoursSinceStatus} h ago" else ""
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "${c.call}  ${"%.1f".format(java.util.Locale.US, c.dialKhz)} kHz dial" + if (c.serviceCode == "XARA") "  · XARA" else "",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        "VARA ${c.bandwidth} · ${km.toInt()} km · ${c.grid}" + (if (c.hours.isNotBlank()) " · hours ${c.hours}" else "") + stale,
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (canTune) TextButton({ add(c.tuneEntry); message = "Added ${c.tuneEntry} to auto-tune." }, enabled = editable) { Text("Add") }
+            }
+        }
+    }
+    Note(
+        "Download fetches Winlink's gateway list from openRMS Atlas (atlas.openrms.dev), only when you tap it. " +
+            "Import file takes Pat's rmslist.json or any Winlink-format list. The list is kept on the phone, so this " +
+            "works with no internet. Dial frequencies are Winlink's listed center minus 1.5 kHz (USB); set the " +
+            "bandwidth shown in your Winlink client." + if (canTune) " Add puts a gateway in the auto-tune list." else "",
+    )
 }

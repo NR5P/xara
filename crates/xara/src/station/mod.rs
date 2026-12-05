@@ -22,12 +22,18 @@ pub(crate) fn secs(t: Time) -> f64 {
 #[derive(Clone, Debug)]
 pub struct Options {
     pub drive_db: f64,
+    /// How long after the last sample leaves the modem the far end has heard it: PTT lead plus the
+    /// sound devices' output and input latency. Sets when answers are expected.
     pub tx_latency: Time,
+    /// How long PTT stays keyed after the last sample: the PTT lead (the audio really is delayed by it).
+    /// `None` means the same as `tx_latency`. Holding PTT for the input latency too would leave the
+    /// station deaf to a quick answer.
+    pub ptt_latency: Option<Time>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { drive_db: DEFAULT_DRIVE_DB, tx_latency: 0 }
+        Self { drive_db: DEFAULT_DRIVE_DB, tx_latency: 0, ptt_latency: None }
     }
 }
 
@@ -97,7 +103,7 @@ impl<S: Arq> Common<S> {
         Self {
             session,
             cfg,
-            tx: TxScheduler::new(opts.tx_latency),
+            tx: TxScheduler::new(opts.tx_latency, opts.ptt_latency.unwrap_or(opts.tx_latency)),
             opts,
             listen_on: true,
             listen: None,

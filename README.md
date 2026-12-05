@@ -195,6 +195,8 @@ see [android/README.md](android/README.md) for the details.
                             rx and tx audio levels
     --monitor               print what's received, other stations' HF traffic too
     --monitor-call CALL     name CALL when heard (repeatable; else #hash)
+    --gateway CALL=KHZ      tune to KHZ (via the rigctld PTT) before calling CALL (repeatable)
+    --gateway-file FILE     more gateways, CALL=KHZ lines, read again at every call
     --monitor-frames        show every frame heard, not just links and text
     --quiet                 no output
     --version and --help    guess
@@ -230,6 +232,7 @@ summary of settings:
 
     --ptt-lead-ms N             PTT held for N ms before xmit (default: 0)
     --ptt-tail-ms N             PTT held for N ms after xmit (default: 100)
+    --audio-latency-ms N        sound device out+in latency to allow for (default: 0)
     --ptt-max-s N               release PTT after N sec max (1-120, default: 30)
 
 ## (tr)uSDX
