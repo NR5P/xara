@@ -9,8 +9,15 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
+    <!-- Android 11+ package visibility: the Winlink launcher opens WoAD -->
+    <queries>
+        <package android:name="com.sumusltd.woad" />
+    </queries>
+
     <application
         android:label="xara"
+        android:icon="@mipmap/ic_xara"
+        android:roundIcon="@mipmap/ic_xara"
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@android:style/Theme.Material.NoActionBar">
 
@@ -23,13 +30,24 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Plugging in a (tr)uSDX offers to open xara, which grants it the USB device. -->
+
+        </activity>
+
+        <!-- One tap: start the modem for the plugged-in radio and open WoAD. Deliberately not started
+             on USB plug-in, so other radio apps (JS8Call...) keep the radio when they are used. -->
+        <activity
+            android:name=".WinlinkActivity"
+            android:exported="true"
+            android:label="Winlink"
+            android:icon="@mipmap/ic_winlink"
+            android:roundIcon="@mipmap/ic_winlink"
+            android:taskAffinity=".winlink"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
-                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <meta-data
-                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
-                android:resource="@xml/usb_serial" />
         </activity>
 
         <service
